@@ -51,6 +51,7 @@ A production case is reported as `converged` only when all of the following rema
 
 - dimensionless velocity-update `Linf` residual;
 - dimensionless pseudo-time update rate `Linf`, computed as `max(|delta u|, |delta v|) * L / (U_lid^2 * dt)`;
+- separate dimensionless steady momentum equation `Linf` residuals on active u and v faces, evaluated on the corrected velocity and updated pressure;
 - dimensionless divergence `Linf` residual;
 - dimensionless divergence `L2` residual;
 - global boundary mass imbalance;
@@ -67,9 +68,9 @@ Possible terminal states include:
 
 Use `--strict` when a script or CI job must fail if any requested case does not converge.
 
-The update-rate gate prevents a very small pseudo-time step from satisfying the raw velocity-update tolerance by itself. The default rate threshold is `1e-5` and can be set using `--tol-steady-rate`. It is a provisional regression tolerance, not a discretization-error bound or a direct momentum-equation residual. The latter remains a follow-up verification task. The computed time step is never increased to meet the configured minimum; an invalid or too-small step produces an error.
+The update-rate gate prevents a very small pseudo-time step from satisfying the raw velocity-update tolerance by itself. The default rate threshold is `1e-5` and can be set using `--tol-steady-rate`. It is a provisional regression tolerance, not a discretization-error bound. The direct steady momentum residuals evaluate `-u·grad(u) - grad(p) + nu*laplacian(u)` using the same spatial stencil as the predictor, without pseudo-time or relaxation scaling. Both component maxima are scaled by `L/U_lid^2`; the default `--tol-momentum` is `1e-5`. This is a check of the discrete steady equations, not proof of continuum accuracy. The computed time step is never increased to meet the configured minimum; an invalid or too-small step produces an error.
 
-The canonical CI regression also runs a three-step negative control with `dt=1e-6`, verifying that a small raw velocity update does not produce a false converged status.
+The canonical CI regression also runs a three-step negative control with `dt=1e-6`, verifying that a small raw velocity update does not produce a false converged status. A second negative control relaxes the rate gate to isolate the direct momentum gate.
 
 ## Quick start
 
@@ -125,6 +126,7 @@ Important numerical options include:
 --poisson-maxIter
 --tol-velocity
 --tol-steady-rate
+--tol-momentum
 --tol-divergence
 --tol-divergence-l2
 --poisson-tol
@@ -149,6 +151,7 @@ ctest --test-dir build --output-on-failure
 The CTest suite includes:
 
 - discrete operator verification;
+- production momentum stencil tests for moving-wall diffusion, constant pressure gradients, and pressure gauge invariance;
 - manufactured Poisson verification and grid refinement;
 - convergence-state logic;
 - the canonical production-solver regression.
@@ -181,6 +184,7 @@ The summary separates:
 - divergence metrics;
 - runtime;
 - normalized pseudo-time update rate (`FinalSteadyRateLinf`);
+- separate momentum equation residuals (`FinalMomentumULinf`, `FinalMomentumVLinf`);
 - Ghia benchmark agreement.
 
 The history file stores iteration-by-iteration convergence information. The field file contains cell-center coordinates, velocity, pressure, speed, and vorticity.
