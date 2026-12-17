@@ -253,6 +253,87 @@ static double poisson_residual(const Field& pressure, const Field& rhs, double h
     return maximum;
 }
 
+// Cell-centered geometric multigrid for the same homogeneous-Neumann
+// Laplacian as the pressure projection. Each level maintains a zero-mean gauge.
+static void mg_smooth(Field& p, const Field& rhs, double h, int sweeps) {
+    const int n = p.rows;
+    for (int sweep = 0; sweep < sweeps; ++sweep) {
+        for (int color = 0; color < 2; ++color) {
+            for (int i = 0; i < n; ++i) {
+                for (int j = (color - i % 2 + 2) % 2; j < n; j += 2) {
+                    double sum = 0.0;
+                    int count = 0;
+                    if (i > 0) { sum += p(i-1,j); ++count; }
+                    if (i+1 < n) { sum += p(i+1,j); ++count; }
+                    if (j > 0) { sum += p(i,j-1); ++count; }
+                    if (j+1 < n) { sum += p(i,j+1); ++count; }
+                    p(i,j) = (sum - h*h*rhs(i,j)) / static_cast<double>(count);
+                }
+            }
+        }
+    }
+    remove_mean(p);
+}
+
+static Field mg_defect(const Field& p, const Field& rhs, double h) {
+    const int n = p.rows;
+    Field r(n,n);
+    for (int i=0; i<n; ++i) for (int j=0; j<n; ++j) {
+        double lap = 0.0;
+        if (i>0) lap += p(i-1,j)-p(i,j);
+        if (i+1<n) lap += p(i+1,j)-p(i,j);
+        if (j>0) lap += p(i,j-1)-p(i,j);
+        if (j+1<n) lap += p(i,j+1)-p(i,j);
+        r(i,j) = rhs(i,j)-lap/(h*h);
+    }
+    remove_mean(r);
+    return r;
+}
+
+static Field mg_restrict(const Field& fine) {
+    const int n = fine.rows/2;
+    Field coarse(n,n);
+    for (int i=0; i<n; ++i) for (int j=0; j<n; ++j)
+        coarse(i,j) = 0.25*(fine(2*i,2*j)+fine(2*i+1,2*j)
+                           +fine(2*i,2*j+1)+fine(2*i+1,2*j+1));
+    remove_mean(coarse);
+    return coarse;
+}
+
+static void mg_prolong_add(Field& fine, const Field& coarse) {
+    const int n=coarse.rows;
+    for (int i=0; i<fine.rows; ++i) for (int j=0; j<fine.cols; ++j) {
+        const double y=0.5*(i+0.5)-0.5, x=0.5*(j+0.5)-0.5;
+        const int iy=static_cast<int>(std::floor(y)), ix=static_cast<int>(std::floor(x));
+        const double wy=y-iy, wx=x-ix;
+        // Constant extension across coarse-grid boundaries enforces zero normal gradient.
+        const int i0=std::clamp(iy,0,n-1), i1=std::clamp(iy+1,0,n-1);
+        const int j0=std::clamp(ix,0,n-1), j1=std::clamp(ix+1,0,n-1);
+        fine(i,j) += (1-wy)*((1-wx)*coarse(i0,j0)+wx*coarse(i0,j1))
+                       +wy*((1-wx)*coarse(i1,j0)+wx*coarse(i1,j1));
+    }
+    remove_mean(fine);
+}
+
+static void mg_vcycle(Field& p, const Field& rhs, double h) {
+    if (p.rows <= 8) { mg_smooth(p,rhs,h,80); return; }
+    mg_smooth(p,rhs,h,3);
+    const Field coarse_rhs=mg_restrict(mg_defect(p,rhs,h));
+    Field correction(coarse_rhs.rows,coarse_rhs.cols);
+    mg_vcycle(correction,coarse_rhs,2*h);
+    mg_prolong_add(p,correction);
+    mg_smooth(p,rhs,h,3);
+}
+
+static bool mg_grid_supported(int n) {
+    if (n < 2) return false;
+    while (n > 8) {
+        if (n%2 != 0) return false;
+        n /= 2;
+    }
+    return true;
+}
+
 static std::pair<Field, PoissonInfo> solve_pressure_poisson(
     Field rhs,
     double h,
@@ -262,8 +343,12 @@ static std::pair<Field, PoissonInfo> solve_pressure_poisson(
     const int cells = rhs.rows;
     const std::string method = upper(solver_name);
     const bool use_sor = method == "RBSOR";
-    if (!use_sor && method != "RBGS") {
-        throw std::runtime_error("Pressure solver must be RBGS or RBSOR");
+    const bool use_mg = method == "MG";
+    if (!use_sor && method != "RBGS" && !use_mg) {
+        throw std::runtime_error("Pressure solver must be RBGS, RBSOR or MG");
+    }
+    if (use_mg && !mg_grid_supported(cells)) {
+        throw std::runtime_error("MG requires even coarsening until the grid is at most 8 cells wide");
     }
 
     const double rhs_mean = std::accumulate(rhs.values.begin(), rhs.values.end(), 0.0)
@@ -284,6 +369,25 @@ static std::pair<Field, PoissonInfo> solve_pressure_poisson(
 
     PoissonInfo info;
     info.omega = omega;
+
+    // MG counts V-cycles, not individual relaxation sweeps. Use equation residuals
+    // at every cycle, with the same absolute/relative tolerances as RBGS/RBSOR.
+    if (use_mg) {
+        for (int cycle = 1; cycle <= config.poisson_max_iterations; ++cycle) {
+            mg_vcycle(pressure, rhs, h);
+            info.iterations = cycle;
+            info.absolute_residual = poisson_residual(pressure, rhs, h);
+            info.relative_residual = info.absolute_residual / rhs_norm;
+            if (!all_finite(pressure) || !std::isfinite(info.absolute_residual)) break;
+            if (info.absolute_residual <= config.poisson_absolute_tolerance
+                || info.relative_residual <= config.poisson_relative_tolerance) {
+                info.converged = true;
+                break;
+            }
+        }
+        remove_mean(pressure);
+        return {std::move(pressure), info};
+    }
 
     for (int iteration = 1; iteration <= config.poisson_max_iterations; ++iteration) {
         for (int color = 0; color < 2; ++color) {
@@ -1050,7 +1154,8 @@ static void print_usage(const char* executable) {
         << "  --no-fields                    Skip full field CSV output\n"
         << "  --strict                       Return a non-zero exit code when a case does not converge\n"
         << "  --maxIter VALUE                Maximum outer iterations\n"
-        << "  --poisson-maxIter VALUE        Maximum pressure iterations\n"
+        << "  --poisson-maxIter VALUE        Maximum pressure sweeps (MG: V-cycles)\n"
+        << "  --pressure RBGS|RBSOR|MG      Pressure solver for a single case\n"
         << "  --tol-velocity VALUE           Dimensionless velocity-update tolerance\n"
         << "  --tol-steady-rate VALUE        Dimensionless pseudo-time update-rate tolerance\n"
         << "  --tol-momentum VALUE           Dimensionless steady momentum equation tolerance\n"
