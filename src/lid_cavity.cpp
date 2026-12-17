@@ -45,6 +45,7 @@ struct Config {
     int maximum_pressure_failures = 3;
 
     double velocity_tolerance = 1e-8;
+    double steady_rate_tolerance = 1e-5;
     double divergence_linf_tolerance = 1e-9;
     double divergence_l2_tolerance = 2e-10;
     double diverged_limit = 1e6;
@@ -79,6 +80,7 @@ struct PoissonInfo {
 
 struct Residuals {
     double velocity_update_linf = 0.0;
+    double steady_rate_linf = 0.0;
     double divergence_linf = 0.0;
     double divergence_l2 = 0.0;
     double global_mass_imbalance = 0.0;
@@ -121,6 +123,7 @@ struct Result {
     std::vector<double> y;
 
     std::vector<double> velocity_history;
+    std::vector<double> steady_rate_history;
     std::vector<double> divergence_linf_history;
     std::vector<double> divergence_l2_history;
     std::vector<double> mass_history;
@@ -353,11 +356,12 @@ static double compute_time_step(
     });
     const double convection_limit = config.cfl * h / maximum_velocity;
     const double diffusion_limit = 0.24 * h * h / std::max(viscosity, 1e-30);
-    return std::clamp(
-        std::min({convection_limit, diffusion_limit, config.dt_max}),
-        config.dt_min,
-        config.dt_max
-    );
+    const double dt = std::min({convection_limit, diffusion_limit, config.dt_max});
+    // Never increase a computed stability bound to meet the configured floor.
+    if (!std::isfinite(dt) || dt < config.dt_min) {
+        throw std::runtime_error("Required pseudo-time step is below the safe configured minimum");
+    }
+    return dt;
 }
 
 static std::tuple<Field, Field, double> predict_velocity(
@@ -468,6 +472,7 @@ static Residuals calculate_residuals(
     const Field& old_u,
     const Field& old_v,
     double h,
+    double dt,
     const Config& config
 ) {
     Residuals residuals;
@@ -484,6 +489,9 @@ static Residuals calculate_residuals(
         );
     }
 
+    // Nondimensional update per unit pseudo-time, not a momentum equation residual.
+    residuals.steady_rate_linf = residuals.velocity_update_linf
+                               * config.length / (config.lid_velocity * dt);
     const Field div = divergence(u, v, h, h, u.rows);
     double square_sum = 0.0;
     for (const double value : div.values) {
@@ -737,12 +745,13 @@ static Result solve_case(
         remove_mean(pressure);
 
         const Residuals residuals = calculate_residuals(
-            u, v, old_u, old_v, h, config
+            u, v, old_u, old_v, h, dt, config
         );
 
         result.iterations = iteration;
         result.final_residuals = residuals;
         result.velocity_history.push_back(residuals.velocity_update_linf);
+        result.steady_rate_history.push_back(residuals.steady_rate_linf);
         result.divergence_linf_history.push_back(residuals.divergence_linf);
         result.divergence_l2_history.push_back(residuals.divergence_l2);
         result.mass_history.push_back(residuals.global_mass_imbalance);
@@ -753,6 +762,7 @@ static Result solve_case(
 
         if (!all_finite(u) || !all_finite(v) || !all_finite(pressure)
             || !std::isfinite(residuals.velocity_update_linf)
+            || !std::isfinite(residuals.steady_rate_linf)
             || !std::isfinite(residuals.divergence_linf)
             || !std::isfinite(residuals.divergence_l2)) {
             result.status = "non_finite";
@@ -773,6 +783,7 @@ static Result solve_case(
 
         const bool passed = poisson.converged
             && residuals.velocity_update_linf <= config.velocity_tolerance
+            && residuals.steady_rate_linf <= config.steady_rate_tolerance
             && residuals.divergence_linf <= config.divergence_linf_tolerance
             && residuals.divergence_l2 <= config.divergence_l2_tolerance
             && residuals.global_mass_imbalance <= 1e-12;
@@ -788,7 +799,7 @@ static Result solve_case(
             break;
         }
 
-        stagnation_history.push_back(residuals.velocity_update_linf);
+        stagnation_history.push_back(residuals.steady_rate_linf);
         if (static_cast<int>(stagnation_history.size()) > config.stagnation_window) {
             stagnation_history.erase(stagnation_history.begin());
         }
@@ -797,7 +808,7 @@ static Result solve_case(
             const double first = stagnation_history.front();
             const double last = stagnation_history.back();
             const double relative_reduction = (first - last) / std::max(first, 1e-30);
-            if (first > config.velocity_tolerance
+            if (first > config.steady_rate_tolerance
                 && relative_reduction < config.stagnation_minimum_reduction) {
                 result.status = "stagnated";
                 break;
@@ -859,7 +870,7 @@ static void write_history(const Result& result, const Config& config) {
     const fs::path path = fs::path(config.data_directory) / (case_name(result) + "_history.csv");
     std::ofstream output(path);
     output << std::setprecision(12);
-    output << "iter,velocity_update_linf,divergence_linf,divergence_l2,global_mass_imbalance,dt,poisson_iters,poisson_relative_residual,poisson_converged\n";
+    output << "iter,velocity_update_linf,divergence_linf,divergence_l2,global_mass_imbalance,dt,poisson_iters,poisson_relative_residual,poisson_converged,steady_rate_linf\n";
     for (std::size_t k = 0; k < result.velocity_history.size(); ++k) {
         output << (k + 1) << ','
                << result.velocity_history[k] << ','
@@ -869,7 +880,8 @@ static void write_history(const Result& result, const Config& config) {
                << result.dt_history[k] << ','
                << result.poisson_iteration_history[k] << ','
                << result.poisson_relative_history[k] << ','
-               << (result.poisson_converged_history[k] ? 1 : 0) << '\n';
+               << (result.poisson_converged_history[k] ? 1 : 0) << ','
+               << result.steady_rate_history[k] << '\n';
     }
 }
 
@@ -897,7 +909,7 @@ static void write_summary_header(std::ofstream& output) {
            << "FinalRu,FinalRv,FinalRcMass,FinalRcDiv,Runtime_s,AvgPoissonIterations,"
            << "AvgPoissonRelResidual,PressureSaturationRatio,HasGhia,ValidationPass,"
            << "Ghia_u_L2,Ghia_v_L2,Ghia_u_Linf,Ghia_v_Linf,Ghia_u_L2_Limit,Ghia_v_L2_Limit,"
-           << "FinalVelocityLinf,FinalDivergenceL2,GlobalMassImbalance,FailedPressureSolves,ConsecutivePasses\n";
+           << "FinalVelocityLinf,FinalDivergenceL2,GlobalMassImbalance,FailedPressureSolves,ConsecutivePasses,FinalSteadyRateLinf\n";
 }
 
 static void write_summary_row(std::ofstream& output, const Result& result) {
@@ -924,7 +936,8 @@ static void write_summary_row(std::ofstream& output, const Result& result) {
            << result.final_residuals.divergence_l2 << ','
            << result.final_residuals.global_mass_imbalance << ','
            << result.failed_pressure_solves << ','
-           << result.consecutive_pass_count << '\n';
+           << result.consecutive_pass_count << ','
+           << result.final_residuals.steady_rate_linf << '\n';
 }
 
 static void configure_mode(
@@ -985,6 +998,7 @@ static void print_usage(const char* executable) {
         << "  --maxIter VALUE                Maximum outer iterations\n"
         << "  --poisson-maxIter VALUE        Maximum pressure iterations\n"
         << "  --tol-velocity VALUE           Dimensionless velocity-update tolerance\n"
+        << "  --tol-steady-rate VALUE        Dimensionless pseudo-time update-rate tolerance\n"
         << "  --tol-divergence VALUE         Dimensionless Linf divergence tolerance\n"
         << "  --tol-divergence-l2 VALUE      Dimensionless L2 divergence tolerance\n"
         << "  --poisson-tol VALUE            Relative pressure residual tolerance\n"
@@ -1051,6 +1065,8 @@ int main(int argc, char** argv) {
                 config.poisson_max_iterations = std::stoi(require_value());
             } else if (argument == "--tol-velocity") {
                 config.velocity_tolerance = std::stod(require_value());
+            } else if (argument == "--tol-steady-rate") {
+                config.steady_rate_tolerance = std::stod(require_value());
             } else if (argument == "--tol-divergence") {
                 config.divergence_linf_tolerance = std::stod(require_value());
             } else if (argument == "--tol-divergence-l2") {
@@ -1072,6 +1088,12 @@ int main(int argc, char** argv) {
             } else {
                 throw std::runtime_error("Unknown argument: " + argument);
             }
+        }
+
+        if (!std::isfinite(config.steady_rate_tolerance) || config.steady_rate_tolerance <= 0.0
+            || !std::isfinite(config.dt_max) || config.dt_max < config.dt_min
+            || !std::isfinite(config.cfl) || config.cfl <= 0.0) {
+            throw std::runtime_error("Require positive finite steady-rate tolerance and CFL, and dt-max >= dt-min");
         }
 
         std::vector<int> meshes;
@@ -1152,6 +1174,7 @@ int main(int argc, char** argv) {
                                   << " quality=" << result.quality
                                   << " iter=" << result.iterations << '/' << result.local_max_iterations
                                   << " vel=" << std::scientific << result.final_residuals.velocity_update_linf
+                                  << " steady_rate=" << result.final_residuals.steady_rate_linf
                                   << " div=" << result.final_residuals.divergence_linf
                                   << " runtime=" << std::fixed << std::setprecision(2) << result.runtime_seconds << "s\n";
                         if (result.ghia.available) {
