@@ -579,6 +579,18 @@ static std::pair<Field, Field> momentum_rhs(
     return momentum_rhs_with_viscosity(u, v, pressure, viscosity, scheme, config);
 }
 
+static std::pair<Field, Field> advance_velocity(
+    const Field& u, const Field& v, const Field& rhs_u, const Field& rhs_v,
+    double factor
+) {
+    Field u_star = u, v_star = v;
+    for (std::size_t k = 0; k < u.values.size(); ++k)
+        u_star.values[k] += factor * rhs_u.values[k];
+    for (std::size_t k = 0; k < v.values.size(); ++k)
+        v_star.values[k] += factor * rhs_v.values[k];
+    return {std::move(u_star), std::move(v_star)};
+}
+
 static std::tuple<Field, Field, double> predict_velocity(
     const Field& u, const Field& v, const Field& pressure,
     int reynolds, const std::string& scheme, const Config& config
@@ -587,16 +599,29 @@ static std::tuple<Field, Field, double> predict_velocity(
     const double viscosity = config.lid_velocity * config.length / static_cast<double>(reynolds);
     const double dt = compute_time_step(u, v, h, viscosity, config);
     auto [rhs_u, rhs_v] = momentum_rhs(u, v, pressure, reynolds, scheme, config);
-    Field u_star = u;
-    Field v_star = v;
-    const double factor = config.momentum_relaxation * dt;
-    for (std::size_t k = 0; k < u.values.size(); ++k) {
-        u_star.values[k] += factor * rhs_u.values[k];
-    }
-    for (std::size_t k = 0; k < v.values.size(); ++k) {
-        v_star.values[k] += factor * rhs_v.values[k];
-    }
+    auto [u_star, v_star] = advance_velocity(u, v, rhs_u, rhs_v, config.momentum_relaxation * dt);
     return {std::move(u_star), std::move(v_star), dt};
+}
+
+// Shared production projection, also used by the forced manufactured test.
+static PoissonInfo project_velocity(
+    Field& u, Field& v, Field& pressure, double h, double dt,
+    const std::string& pressure_solver, const Config& config
+) {
+    const int cells = pressure.rows;
+    Field rhs = divergence(u, v, h, h, cells);
+    for (double& value : rhs.values) value /= dt;
+    auto [correction, info] = solve_pressure_poisson(std::move(rhs), h, pressure_solver, config);
+    for (int i = 0; i < cells; ++i)
+        for (int j = 1; j < cells; ++j)
+            u(i,j) -= dt*(correction(i,j)-correction(i,j-1))/h;
+    for (int i = 1; i < cells; ++i)
+        for (int j = 0; j < cells; ++j)
+            v(i,j) -= dt*(correction(i,j)-correction(i-1,j))/h;
+    for (std::size_t k=0; k<pressure.values.size(); ++k)
+        pressure.values[k] += config.pressure_relaxation * correction.values[k];
+    remove_mean(pressure);
+    return info;
 }
 
 static Residuals calculate_residuals(
@@ -854,38 +879,15 @@ static Result solve_case(
             u, v, pressure, reynolds, scheme, config
         );
 
-        Field rhs = divergence(u_star, v_star, h, h, cells);
-        for (double& value : rhs.values) {
-            value /= dt;
-        }
-
-        auto [pressure_correction, poisson] = solve_pressure_poisson(
-            rhs, h, pressure_solver, config
-        );
-
+        u = std::move(u_star);
+        v = std::move(v_star);
+        const PoissonInfo poisson = project_velocity(u,v,pressure,h,dt,pressure_solver,config);
         if (poisson.converged) {
             consecutive_pressure_failures = 0;
         } else {
             ++consecutive_pressure_failures;
             ++result.failed_pressure_solves;
         }
-
-        u = u_star;
-        v = v_star;
-        for (int i = 0; i < cells; ++i) {
-            for (int j = 1; j < cells; ++j) {
-                u(i, j) -= dt * (pressure_correction(i, j) - pressure_correction(i, j - 1)) / h;
-            }
-        }
-        for (int i = 1; i < cells; ++i) {
-            for (int j = 0; j < cells; ++j) {
-                v(i, j) -= dt * (pressure_correction(i, j) - pressure_correction(i - 1, j)) / h;
-            }
-        }
-        for (std::size_t k = 0; k < pressure.values.size(); ++k) {
-            pressure.values[k] += config.pressure_relaxation * pressure_correction.values[k];
-        }
-        remove_mean(pressure);
 
         const Residuals residuals = calculate_residuals(
             u, v, old_u, old_v, h, dt, pressure, reynolds, scheme, config
