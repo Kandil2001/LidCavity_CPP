@@ -14,6 +14,9 @@
 #include <tuple>
 #include <utility>
 #include <vector>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 namespace fs = std::filesystem;
 constexpr double PI = 3.141592653589793238462643383279502884;
@@ -45,6 +48,8 @@ struct Config {
     int maximum_pressure_failures = 3;
 
     double velocity_tolerance = 1e-8;
+    double steady_rate_tolerance = 1e-5;
+    double momentum_tolerance = 1e-5;
     double divergence_linf_tolerance = 1e-9;
     double divergence_l2_tolerance = 2e-10;
     double diverged_limit = 1e6;
@@ -79,6 +84,9 @@ struct PoissonInfo {
 
 struct Residuals {
     double velocity_update_linf = 0.0;
+    double steady_rate_linf = 0.0;
+    double momentum_u_linf = 0.0;
+    double momentum_v_linf = 0.0;
     double divergence_linf = 0.0;
     double divergence_l2 = 0.0;
     double global_mass_imbalance = 0.0;
@@ -105,6 +113,7 @@ struct Result {
     std::string quality = "needs_improvement";
 
     int iterations = 0;
+    int actual_threads = 1;
     int local_max_iterations = 0;
     int failed_pressure_solves = 0;
     int consecutive_pass_count = 0;
@@ -121,6 +130,9 @@ struct Result {
     std::vector<double> y;
 
     std::vector<double> velocity_history;
+    std::vector<double> steady_rate_history;
+    std::vector<double> momentum_u_history;
+    std::vector<double> momentum_v_history;
     std::vector<double> divergence_linf_history;
     std::vector<double> divergence_l2_history;
     std::vector<double> mass_history;
@@ -211,6 +223,9 @@ static double v_with_wall_ghost(const Field& v, int i, int j, int cells) {
 
 static Field divergence(const Field& u, const Field& v, double dx, double dy, int cells) {
     Field result(cells, cells, 0.0);
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if(cells >= 64)
+#endif
     for (int i = 0; i < cells; ++i) {
         for (int j = 0; j < cells; ++j) {
             result(i, j) = (u(i, j + 1) - u(i, j)) / dx
@@ -223,6 +238,9 @@ static Field divergence(const Field& u, const Field& v, double dx, double dy, in
 static double poisson_residual(const Field& pressure, const Field& rhs, double h) {
     const int cells = pressure.rows;
     double maximum = 0.0;
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if(cells >= 64) reduction(max:maximum)
+#endif
     for (int i = 0; i < cells; ++i) {
         for (int j = 0; j < cells; ++j) {
             double laplacian = 0.0;
@@ -239,10 +257,104 @@ static double poisson_residual(const Field& pressure, const Field& rhs, double h
                 laplacian += pressure(i, j + 1) - pressure(i, j);
             }
             laplacian /= h * h;
-            maximum = std::max(maximum, std::abs(laplacian - rhs(i, j)));
+            const double defect = std::abs(laplacian - rhs(i,j));
+            maximum = std::max(maximum, std::isfinite(defect) ? defect : std::numeric_limits<double>::infinity());
         }
     }
     return maximum;
+}
+
+// Cell-centered geometric multigrid for the same homogeneous-Neumann
+// Laplacian as the pressure projection. Each level maintains a zero-mean gauge.
+static void mg_smooth(Field& p, const Field& rhs, double h, int sweeps) {
+    const int n = p.rows;
+    for (int sweep = 0; sweep < sweeps; ++sweep) {
+        for (int color = 0; color < 2; ++color) {
+#ifdef _OPENMP
+            #pragma omp parallel for schedule(static) if(n >= 64)
+#endif
+            for (int i = 0; i < n; ++i) {
+                for (int j = (color - i % 2 + 2) % 2; j < n; j += 2) {
+                    double sum = 0.0;
+                    int count = 0;
+                    if (i > 0) { sum += p(i-1,j); ++count; }
+                    if (i+1 < n) { sum += p(i+1,j); ++count; }
+                    if (j > 0) { sum += p(i,j-1); ++count; }
+                    if (j+1 < n) { sum += p(i,j+1); ++count; }
+                    p(i,j) = (sum - h*h*rhs(i,j)) / static_cast<double>(count);
+                }
+            }
+        }
+    }
+    remove_mean(p);
+}
+
+static Field mg_defect(const Field& p, const Field& rhs, double h) {
+    const int n = p.rows;
+    Field r(n,n);
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if(n >= 64)
+#endif
+    for (int i=0; i<n; ++i) for (int j=0; j<n; ++j) {
+        double lap = 0.0;
+        if (i>0) lap += p(i-1,j)-p(i,j);
+        if (i+1<n) lap += p(i+1,j)-p(i,j);
+        if (j>0) lap += p(i,j-1)-p(i,j);
+        if (j+1<n) lap += p(i,j+1)-p(i,j);
+        r(i,j) = rhs(i,j)-lap/(h*h);
+    }
+    remove_mean(r);
+    return r;
+}
+
+static Field mg_restrict(const Field& fine) {
+    const int n = fine.rows/2;
+    Field coarse(n,n);
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if(n >= 64)
+#endif
+    for (int i=0; i<n; ++i) for (int j=0; j<n; ++j)
+        coarse(i,j) = 0.25*(fine(2*i,2*j)+fine(2*i+1,2*j)
+                           +fine(2*i,2*j+1)+fine(2*i+1,2*j+1));
+    remove_mean(coarse);
+    return coarse;
+}
+
+static void mg_prolong_add(Field& fine, const Field& coarse) {
+    const int n=coarse.rows;
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if(fine.rows >= 64)
+#endif
+    for (int i=0; i<fine.rows; ++i) for (int j=0; j<fine.cols; ++j) {
+        const double y=0.5*(i+0.5)-0.5, x=0.5*(j+0.5)-0.5;
+        const int iy=static_cast<int>(std::floor(y)), ix=static_cast<int>(std::floor(x));
+        const double wy=y-iy, wx=x-ix;
+        // Constant extension across coarse-grid boundaries enforces zero normal gradient.
+        const int i0=std::clamp(iy,0,n-1), i1=std::clamp(iy+1,0,n-1);
+        const int j0=std::clamp(ix,0,n-1), j1=std::clamp(ix+1,0,n-1);
+        fine(i,j) += (1-wy)*((1-wx)*coarse(i0,j0)+wx*coarse(i0,j1))
+                       +wy*((1-wx)*coarse(i1,j0)+wx*coarse(i1,j1));
+    }
+    remove_mean(fine);
+}
+
+static void mg_vcycle(Field& p, const Field& rhs, double h) {
+    if (p.rows <= 8) { mg_smooth(p,rhs,h,80); return; }
+    mg_smooth(p,rhs,h,3);
+    const Field coarse_rhs=mg_restrict(mg_defect(p,rhs,h));
+    Field correction(coarse_rhs.rows,coarse_rhs.cols);
+    mg_vcycle(correction,coarse_rhs,2*h);
+    mg_prolong_add(p,correction);
+    mg_smooth(p,rhs,h,3);
+}
+
+static bool mg_grid_supported(int n) {
+    if (n < 2) return false;
+    while (n > 8) {
+        if (n%2 != 0) return false;
+        n /= 2;
+    }
+    return true;
 }
 
 static std::pair<Field, PoissonInfo> solve_pressure_poisson(
@@ -254,8 +366,12 @@ static std::pair<Field, PoissonInfo> solve_pressure_poisson(
     const int cells = rhs.rows;
     const std::string method = upper(solver_name);
     const bool use_sor = method == "RBSOR";
-    if (!use_sor && method != "RBGS") {
-        throw std::runtime_error("Pressure solver must be RBGS or RBSOR");
+    const bool use_mg = method == "MG";
+    if (!use_sor && method != "RBGS" && !use_mg) {
+        throw std::runtime_error("Pressure solver must be RBGS, RBSOR or MG");
+    }
+    if (use_mg && !mg_grid_supported(cells)) {
+        throw std::runtime_error("MG requires even coarsening until the grid is at most 8 cells wide");
     }
 
     const double rhs_mean = std::accumulate(rhs.values.begin(), rhs.values.end(), 0.0)
@@ -277,8 +393,30 @@ static std::pair<Field, PoissonInfo> solve_pressure_poisson(
     PoissonInfo info;
     info.omega = omega;
 
+    // MG counts V-cycles, not individual relaxation sweeps. Use equation residuals
+    // at every cycle, with the same absolute/relative tolerances as RBGS/RBSOR.
+    if (use_mg) {
+        for (int cycle = 1; cycle <= config.poisson_max_iterations; ++cycle) {
+            mg_vcycle(pressure, rhs, h);
+            info.iterations = cycle;
+            info.absolute_residual = poisson_residual(pressure, rhs, h);
+            info.relative_residual = info.absolute_residual / rhs_norm;
+            if (!all_finite(pressure) || !std::isfinite(info.absolute_residual)) break;
+            if (info.absolute_residual <= config.poisson_absolute_tolerance
+                || info.relative_residual <= config.poisson_relative_tolerance) {
+                info.converged = true;
+                break;
+            }
+        }
+        remove_mean(pressure);
+        return {std::move(pressure), info};
+    }
+
     for (int iteration = 1; iteration <= config.poisson_max_iterations; ++iteration) {
         for (int color = 0; color < 2; ++color) {
+#ifdef _OPENMP
+            #pragma omp parallel for schedule(static) if(cells >= 64)
+#endif
             for (int i = 0; i < cells; ++i) {
                 for (int j = 0; j < cells; ++j) {
                     if (((i + j) & 1) != color) {
@@ -343,40 +481,57 @@ static double compute_time_step(
     const Field& v,
     double h,
     double viscosity,
+    const std::string& scheme,
     const Config& config
 ) {
-    const double maximum_velocity = std::max({
-        maximum_absolute(u),
-        maximum_absolute(v),
-        config.lid_velocity,
-        1e-12
-    });
-    const double convection_limit = config.cfl * h / maximum_velocity;
-    const double diffusion_limit = 0.24 * h * h / std::max(viscosity, 1e-30);
-    return std::clamp(
-        std::min({convection_limit, diffusion_limit, config.dt_max}),
-        config.dt_min,
-        config.dt_max
-    );
+    const double umax = std::max({maximum_absolute(u), std::abs(config.lid_velocity), 1e-12});
+    const double vmax = maximum_absolute(v);
+    if (!all_finite(u) || !all_finite(v) || !std::isfinite(viscosity) || viscosity <= 0.0
+        || !std::isfinite(h) || h <= 0.0)
+        throw std::runtime_error("Invalid state for pseudo-time step calculation");
+    const double convection_limit = config.cfl * h / (umax + vmax);
+    const double diffusion_limit = 0.24 * h * h / viscosity;
+    // Frozen-coefficient advection-diffusion bounds with a safety margin.
+    // These are not a proof of nonlinear stability near cavity walls.
+    const std::string method = lower(scheme);
+    double combined_limit;
+    if (method == "upwind") {
+        combined_limit = 0.9 / ((umax + vmax)/h + 4.0*viscosity/(h*h));
+    } else if (method == "central") {
+        combined_limit = 1.8 / (8.0*viscosity/(h*h) + (umax*umax+vmax*vmax)/viscosity);
+    } else {
+        throw std::runtime_error("Convection scheme must be upwind or central");
+    }
+    const double dt = std::min({convection_limit, diffusion_limit, combined_limit, config.dt_max});
+    // Never increase a computed stability bound to meet the configured floor.
+    if (!std::isfinite(dt) || dt < config.dt_min) {
+        throw std::runtime_error("Required pseudo-time step is below the safe configured minimum");
+    }
+    return dt;
 }
 
-static std::tuple<Field, Field, double> predict_velocity(
+// Evaluate the actual unrelaxed discrete momentum RHS on interior velocity faces.
+// This is also the single source of the predictor's spatial discretization.
+static std::pair<Field, Field> momentum_rhs_with_viscosity(
     const Field& u,
     const Field& v,
     const Field& pressure,
-    int reynolds,
+    double viscosity,
     const std::string& scheme_name,
     const Config& config
 ) {
     const int cells = pressure.rows;
     const double h = config.length / static_cast<double>(cells);
-    const double viscosity = config.lid_velocity * config.length / static_cast<double>(reynolds);
-    const double dt = compute_time_step(u, v, h, viscosity, config);
     const std::string scheme = lower(scheme_name);
+    if (scheme != "upwind" && scheme != "central")
+        throw std::runtime_error("Convection scheme must be upwind or central");
 
-    Field u_star = u;
-    Field v_star = v;
+    Field rhs_u(u.rows, u.cols, 0.0);
+    Field rhs_v(v.rows, v.cols, 0.0);
 
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if(cells >= 64)
+#endif
     for (int i = 0; i < cells; ++i) {
         for (int j = 1; j < cells; ++j) {
             const double u_center = u(i, j);
@@ -395,15 +550,13 @@ static std::tuple<Field, Field, double> predict_velocity(
             if (scheme == "central") {
                 du_dx = (u_east - u_west) / (2.0 * h);
                 du_dy = (u_north - u_south) / (2.0 * h);
-            } else if (scheme == "upwind") {
+            } else {
                 du_dx = u_center >= 0.0
                     ? (u_center - u_west) / h
                     : (u_east - u_center) / h;
                 du_dy = v_at_u >= 0.0
                     ? (u_center - u_south) / h
                     : (u_north - u_center) / h;
-            } else {
-                throw std::runtime_error("Convection scheme must be upwind or central");
             }
 
             const double laplacian = (
@@ -412,13 +565,14 @@ static std::tuple<Field, Field, double> predict_velocity(
             ) / (h * h);
             const double pressure_gradient = (pressure(i, j) - pressure(i, j - 1)) / h;
 
-            u_star(i, j) = u_center + config.momentum_relaxation * dt * (
-                -u_center * du_dx - v_at_u * du_dy
-                - pressure_gradient + viscosity * laplacian
-            );
+            rhs_u(i, j) = -u_center * du_dx - v_at_u * du_dy
+                          - pressure_gradient + viscosity * laplacian;
         }
     }
 
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if(cells >= 64)
+#endif
     for (int i = 1; i < cells; ++i) {
         for (int j = 0; j < cells; ++j) {
             const double v_center = v(i, j);
@@ -437,7 +591,7 @@ static std::tuple<Field, Field, double> predict_velocity(
             if (scheme == "central") {
                 dv_dx = (v_east - v_west) / (2.0 * h);
                 dv_dy = (v_north - v_south) / (2.0 * h);
-            } else if (scheme == "upwind") {
+            } else {
                 dv_dx = u_at_v >= 0.0
                     ? (v_center - v_west) / h
                     : (v_east - v_center) / h;
@@ -452,14 +606,80 @@ static std::tuple<Field, Field, double> predict_velocity(
             ) / (h * h);
             const double pressure_gradient = (pressure(i, j) - pressure(i - 1, j)) / h;
 
-            v_star(i, j) = v_center + config.momentum_relaxation * dt * (
-                -u_at_v * dv_dx - v_center * dv_dy
-                - pressure_gradient + viscosity * laplacian
-            );
+            rhs_v(i, j) = -u_at_v * dv_dx - v_center * dv_dy
+                          - pressure_gradient + viscosity * laplacian;
         }
     }
 
-    return {u_star, v_star, dt};
+    return {std::move(rhs_u), std::move(rhs_v)};
+}
+
+static std::pair<Field, Field> momentum_rhs(
+    const Field& u, const Field& v, const Field& pressure,
+    int reynolds, const std::string& scheme, const Config& config
+) {
+    const double viscosity = config.lid_velocity * config.length / static_cast<double>(reynolds);
+    return momentum_rhs_with_viscosity(u, v, pressure, viscosity, scheme, config);
+}
+
+static std::pair<Field, Field> advance_velocity(
+    const Field& u, const Field& v, const Field& rhs_u, const Field& rhs_v,
+    double factor
+) {
+    Field u_star = u, v_star = v;
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if(u.rows >= 64)
+#endif
+    for (std::size_t k = 0; k < u.values.size(); ++k)
+        u_star.values[k] += factor * rhs_u.values[k];
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if(u.rows >= 64)
+#endif
+    for (std::size_t k = 0; k < v.values.size(); ++k)
+        v_star.values[k] += factor * rhs_v.values[k];
+    return {std::move(u_star), std::move(v_star)};
+}
+
+static std::tuple<Field, Field, double> predict_velocity(
+    const Field& u, const Field& v, const Field& pressure,
+    int reynolds, const std::string& scheme, const Config& config
+) {
+    const double h = config.length / static_cast<double>(pressure.rows);
+    const double viscosity = config.lid_velocity * config.length / static_cast<double>(reynolds);
+    const double dt = compute_time_step(u, v, h, viscosity, scheme, config);
+    auto [rhs_u, rhs_v] = momentum_rhs(u, v, pressure, reynolds, scheme, config);
+    auto [u_star, v_star] = advance_velocity(u, v, rhs_u, rhs_v, config.momentum_relaxation * dt);
+    return {std::move(u_star), std::move(v_star), dt};
+}
+
+// Shared production projection, also used by the forced manufactured test.
+static PoissonInfo project_velocity(
+    Field& u, Field& v, Field& pressure, double h, double dt,
+    const std::string& pressure_solver, const Config& config
+) {
+    const int cells = pressure.rows;
+    Field rhs = divergence(u, v, h, h, cells);
+    for (double& value : rhs.values) value /= dt;
+    auto [correction, info] = solve_pressure_poisson(std::move(rhs), h, pressure_solver, config);
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if(cells >= 64)
+#endif
+    for (int i = 0; i < cells; ++i)
+        for (int j = 1; j < cells; ++j)
+            u(i,j) -= dt*(correction(i,j)-correction(i,j-1))/h;
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if(cells >= 64)
+#endif
+    for (int i = 1; i < cells; ++i)
+        for (int j = 0; j < cells; ++j)
+            v(i,j) -= dt*(correction(i,j)-correction(i-1,j))/h;
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if(cells >= 64)
+#endif
+    for (std::size_t k=0; k<pressure.values.size(); ++k)
+        pressure.values[k] += config.pressure_relaxation * correction.values[k];
+    remove_mean(pressure);
+    return info;
 }
 
 static Residuals calculate_residuals(
@@ -468,6 +688,10 @@ static Residuals calculate_residuals(
     const Field& old_u,
     const Field& old_v,
     double h,
+    double dt,
+    const Field& pressure,
+    int reynolds,
+    const std::string& scheme,
     const Config& config
 ) {
     Residuals residuals;
@@ -484,6 +708,16 @@ static Residuals calculate_residuals(
         );
     }
 
+    // Nondimensional update per unit pseudo-time, not a momentum equation residual.
+    residuals.steady_rate_linf = residuals.velocity_update_linf
+                               * config.length / (config.lid_velocity * dt);
+    // Evaluate the equation on the corrected velocity and updated pressure.
+    const auto [rhs_u, rhs_v] = momentum_rhs(u, v, pressure, reynolds, scheme, config);
+    const double scale = config.length / (config.lid_velocity * config.lid_velocity);
+    residuals.momentum_u_linf = all_finite(rhs_u)
+        ? scale * maximum_absolute(rhs_u) : std::numeric_limits<double>::infinity();
+    residuals.momentum_v_linf = all_finite(rhs_v)
+        ? scale * maximum_absolute(rhs_v) : std::numeric_limits<double>::infinity();
     const Field div = divergence(u, v, h, h, u.rows);
     double square_sum = 0.0;
     for (const double value : div.values) {
@@ -688,6 +922,16 @@ static Result solve_case(
     result.scheme = scheme;
     result.pressure_solver = pressure_solver;
     result.local_max_iterations = config.max_iterations;
+#ifdef _OPENMP
+    // Probe the actual team before the timed solve, without charging startup to one case.
+    if (cells >= 64) {
+        #pragma omp parallel
+        {
+            #pragma omp single
+            result.actual_threads = omp_get_num_threads();
+        }
+    }
+#endif
 
     int consecutive_passes = 0;
     int consecutive_pressure_failures = 0;
@@ -703,15 +947,9 @@ static Result solve_case(
             u, v, pressure, reynolds, scheme, config
         );
 
-        Field rhs = divergence(u_star, v_star, h, h, cells);
-        for (double& value : rhs.values) {
-            value /= dt;
-        }
-
-        auto [pressure_correction, poisson] = solve_pressure_poisson(
-            rhs, h, pressure_solver, config
-        );
-
+        u = std::move(u_star);
+        v = std::move(v_star);
+        const PoissonInfo poisson = project_velocity(u,v,pressure,h,dt,pressure_solver,config);
         if (poisson.converged) {
             consecutive_pressure_failures = 0;
         } else {
@@ -719,30 +957,16 @@ static Result solve_case(
             ++result.failed_pressure_solves;
         }
 
-        u = u_star;
-        v = v_star;
-        for (int i = 0; i < cells; ++i) {
-            for (int j = 1; j < cells; ++j) {
-                u(i, j) -= dt * (pressure_correction(i, j) - pressure_correction(i, j - 1)) / h;
-            }
-        }
-        for (int i = 1; i < cells; ++i) {
-            for (int j = 0; j < cells; ++j) {
-                v(i, j) -= dt * (pressure_correction(i, j) - pressure_correction(i - 1, j)) / h;
-            }
-        }
-        for (std::size_t k = 0; k < pressure.values.size(); ++k) {
-            pressure.values[k] += config.pressure_relaxation * pressure_correction.values[k];
-        }
-        remove_mean(pressure);
-
         const Residuals residuals = calculate_residuals(
-            u, v, old_u, old_v, h, config
+            u, v, old_u, old_v, h, dt, pressure, reynolds, scheme, config
         );
 
         result.iterations = iteration;
         result.final_residuals = residuals;
         result.velocity_history.push_back(residuals.velocity_update_linf);
+        result.steady_rate_history.push_back(residuals.steady_rate_linf);
+        result.momentum_u_history.push_back(residuals.momentum_u_linf);
+        result.momentum_v_history.push_back(residuals.momentum_v_linf);
         result.divergence_linf_history.push_back(residuals.divergence_linf);
         result.divergence_l2_history.push_back(residuals.divergence_l2);
         result.mass_history.push_back(residuals.global_mass_imbalance);
@@ -753,6 +977,9 @@ static Result solve_case(
 
         if (!all_finite(u) || !all_finite(v) || !all_finite(pressure)
             || !std::isfinite(residuals.velocity_update_linf)
+            || !std::isfinite(residuals.steady_rate_linf)
+            || !std::isfinite(residuals.momentum_u_linf)
+            || !std::isfinite(residuals.momentum_v_linf)
             || !std::isfinite(residuals.divergence_linf)
             || !std::isfinite(residuals.divergence_l2)) {
             result.status = "non_finite";
@@ -773,6 +1000,9 @@ static Result solve_case(
 
         const bool passed = poisson.converged
             && residuals.velocity_update_linf <= config.velocity_tolerance
+            && residuals.steady_rate_linf <= config.steady_rate_tolerance
+            && residuals.momentum_u_linf <= config.momentum_tolerance
+            && residuals.momentum_v_linf <= config.momentum_tolerance
             && residuals.divergence_linf <= config.divergence_linf_tolerance
             && residuals.divergence_l2 <= config.divergence_l2_tolerance
             && residuals.global_mass_imbalance <= 1e-12;
@@ -788,7 +1018,12 @@ static Result solve_case(
             break;
         }
 
-        stagnation_history.push_back(residuals.velocity_update_linf);
+        const double steady_monitor = std::max({
+            residuals.steady_rate_linf / config.steady_rate_tolerance,
+            residuals.momentum_u_linf / config.momentum_tolerance,
+            residuals.momentum_v_linf / config.momentum_tolerance
+        });
+        stagnation_history.push_back(steady_monitor);
         if (static_cast<int>(stagnation_history.size()) > config.stagnation_window) {
             stagnation_history.erase(stagnation_history.begin());
         }
@@ -797,7 +1032,7 @@ static Result solve_case(
             const double first = stagnation_history.front();
             const double last = stagnation_history.back();
             const double relative_reduction = (first - last) / std::max(first, 1e-30);
-            if (first > config.velocity_tolerance
+            if (first > 1.0
                 && relative_reduction < config.stagnation_minimum_reduction) {
                 result.status = "stagnated";
                 break;
@@ -859,7 +1094,7 @@ static void write_history(const Result& result, const Config& config) {
     const fs::path path = fs::path(config.data_directory) / (case_name(result) + "_history.csv");
     std::ofstream output(path);
     output << std::setprecision(12);
-    output << "iter,velocity_update_linf,divergence_linf,divergence_l2,global_mass_imbalance,dt,poisson_iters,poisson_relative_residual,poisson_converged\n";
+    output << "iter,velocity_update_linf,divergence_linf,divergence_l2,global_mass_imbalance,dt,poisson_iters,poisson_relative_residual,poisson_converged,steady_rate_linf,momentum_u_linf,momentum_v_linf\n";
     for (std::size_t k = 0; k < result.velocity_history.size(); ++k) {
         output << (k + 1) << ','
                << result.velocity_history[k] << ','
@@ -869,7 +1104,10 @@ static void write_history(const Result& result, const Config& config) {
                << result.dt_history[k] << ','
                << result.poisson_iteration_history[k] << ','
                << result.poisson_relative_history[k] << ','
-               << (result.poisson_converged_history[k] ? 1 : 0) << '\n';
+               << (result.poisson_converged_history[k] ? 1 : 0) << ','
+               << result.steady_rate_history[k] << ','
+               << result.momentum_u_history[k] << ','
+               << result.momentum_v_history[k] << '\n';
     }
 }
 
@@ -897,7 +1135,7 @@ static void write_summary_header(std::ofstream& output) {
            << "FinalRu,FinalRv,FinalRcMass,FinalRcDiv,Runtime_s,AvgPoissonIterations,"
            << "AvgPoissonRelResidual,PressureSaturationRatio,HasGhia,ValidationPass,"
            << "Ghia_u_L2,Ghia_v_L2,Ghia_u_Linf,Ghia_v_Linf,Ghia_u_L2_Limit,Ghia_v_L2_Limit,"
-           << "FinalVelocityLinf,FinalDivergenceL2,GlobalMassImbalance,FailedPressureSolves,ConsecutivePasses\n";
+           << "FinalVelocityLinf,FinalDivergenceL2,GlobalMassImbalance,FailedPressureSolves,ConsecutivePasses,FinalSteadyRateLinf,FinalMomentumULinf,FinalMomentumVLinf,ActualThreads\n";
 }
 
 static void write_summary_row(std::ofstream& output, const Result& result) {
@@ -924,7 +1162,11 @@ static void write_summary_row(std::ofstream& output, const Result& result) {
            << result.final_residuals.divergence_l2 << ','
            << result.final_residuals.global_mass_imbalance << ','
            << result.failed_pressure_solves << ','
-           << result.consecutive_pass_count << '\n';
+           << result.consecutive_pass_count << ','
+           << result.final_residuals.steady_rate_linf << ','
+           << result.final_residuals.momentum_u_linf << ','
+           << result.final_residuals.momentum_v_linf << ','
+           << result.actual_threads << '\n';
 }
 
 static void configure_mode(
@@ -980,11 +1222,15 @@ static void print_usage(const char* executable) {
         << "  " << executable << " --mode smoke|single|quick|medium|grid|full\n"
         << "  " << executable << " --single --N 32 --Re 100 --scheme upwind --pressure RBSOR\n\n"
         << "Options:\n"
+        << "  --build-info                   Report compiled execution backend\n"
         << "  --no-fields                    Skip full field CSV output\n"
         << "  --strict                       Return a non-zero exit code when a case does not converge\n"
         << "  --maxIter VALUE                Maximum outer iterations\n"
-        << "  --poisson-maxIter VALUE        Maximum pressure iterations\n"
+        << "  --poisson-maxIter VALUE        Maximum pressure sweeps (MG: V-cycles)\n"
+        << "  --pressure RBGS|RBSOR|MG      Pressure solver for a single case\n"
         << "  --tol-velocity VALUE           Dimensionless velocity-update tolerance\n"
+        << "  --tol-steady-rate VALUE        Dimensionless pseudo-time update-rate tolerance\n"
+        << "  --tol-momentum VALUE           Dimensionless steady momentum equation tolerance\n"
         << "  --tol-divergence VALUE         Dimensionless Linf divergence tolerance\n"
         << "  --tol-divergence-l2 VALUE      Dimensionless L2 divergence tolerance\n"
         << "  --poisson-tol VALUE            Relative pressure residual tolerance\n"
@@ -1015,7 +1261,14 @@ int main(int argc, char** argv) {
                 return argv[++i];
             };
 
-            if (argument == "--help" || argument == "-h") {
+            if (argument == "--build-info") {
+#ifdef _OPENMP
+                std::cout << "OpenMP=1\nOpenMPVersion=" << _OPENMP << "\n";
+#else
+                std::cout << "OpenMP=0\n";
+#endif
+                return 0;
+            } else if (argument == "--help" || argument == "-h") {
                 print_usage(argv[0]);
                 return 0;
             } else if (argument == "--mode") {
@@ -1051,6 +1304,10 @@ int main(int argc, char** argv) {
                 config.poisson_max_iterations = std::stoi(require_value());
             } else if (argument == "--tol-velocity") {
                 config.velocity_tolerance = std::stod(require_value());
+            } else if (argument == "--tol-steady-rate") {
+                config.steady_rate_tolerance = std::stod(require_value());
+            } else if (argument == "--tol-momentum") {
+                config.momentum_tolerance = std::stod(require_value());
             } else if (argument == "--tol-divergence") {
                 config.divergence_linf_tolerance = std::stod(require_value());
             } else if (argument == "--tol-divergence-l2") {
@@ -1074,6 +1331,15 @@ int main(int argc, char** argv) {
             }
         }
 
+        if (!std::isfinite(config.momentum_tolerance) || config.momentum_tolerance <= 0.0) {
+            throw std::runtime_error("Require positive finite momentum tolerance");
+        }
+        if (!std::isfinite(config.steady_rate_tolerance) || config.steady_rate_tolerance <= 0.0
+            || !std::isfinite(config.dt_max) || config.dt_max < config.dt_min
+            || !std::isfinite(config.cfl) || config.cfl <= 0.0) {
+            throw std::runtime_error("Require positive finite steady-rate tolerance and CFL, and dt-max >= dt-min");
+        }
+
         std::vector<int> meshes;
         std::vector<int> reynolds_numbers;
         std::vector<std::string> schemes;
@@ -1086,6 +1352,9 @@ int main(int argc, char** argv) {
             pressure_solvers = {upper(single_pressure)};
         }
 
+        if (std::any_of(meshes.begin(), meshes.end(), [](int n){return n<2;})
+            || std::any_of(reynolds_numbers.begin(), reynolds_numbers.end(), [](int re){return re<1;}))
+            throw std::runtime_error("Grid size must be at least 2 and Reynolds number positive");
         fs::create_directories(config.data_directory);
         const fs::path summary_path = fs::path(config.data_directory) / ("study_summary_" + lower(mode) + ".csv");
         std::ofstream summary(summary_path);
@@ -1152,6 +1421,9 @@ int main(int argc, char** argv) {
                                   << " quality=" << result.quality
                                   << " iter=" << result.iterations << '/' << result.local_max_iterations
                                   << " vel=" << std::scientific << result.final_residuals.velocity_update_linf
+                                  << " steady_rate=" << result.final_residuals.steady_rate_linf
+                                  << " momentum=" << std::max(result.final_residuals.momentum_u_linf,
+                                                                result.final_residuals.momentum_v_linf)
                                   << " div=" << result.final_residuals.divergence_linf
                                   << " runtime=" << std::fixed << std::setprecision(2) << result.runtime_seconds << "s\n";
                         if (result.ghia.available) {

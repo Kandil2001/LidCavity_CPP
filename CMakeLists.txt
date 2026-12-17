@@ -6,8 +6,15 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(LIDCAVITY_ENABLE_SANITIZERS "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
+option(LIDCAVITY_ENABLE_OPENMP "Enable OpenMP in the shared production solver" OFF)
+if(LIDCAVITY_ENABLE_OPENMP)
+    find_package(OpenMP REQUIRED COMPONENTS CXX)
+endif()
 
 function(lidcavity_apply_warnings target)
+    if(LIDCAVITY_ENABLE_OPENMP)
+        target_link_libraries(${target} PRIVATE OpenMP::OpenMP_CXX)
+    endif()
     target_compile_options(${target} PRIVATE
         -Wall -Wextra -Wpedantic -Wconversion -Wshadow
     )
@@ -40,6 +47,9 @@ endfunction()
 add_lidcavity_test(test_operators tests/test_operators.cpp)
 add_lidcavity_test(test_poisson tests/test_poisson.cpp)
 add_lidcavity_test(test_convergence tests/test_convergence.cpp)
+add_lidcavity_test(test_production_momentum tests/test_production_momentum.cpp)
+add_lidcavity_test(test_manufactured_momentum tests/test_manufactured_momentum.cpp)
+add_lidcavity_test(test_multigrid tests/test_multigrid.cpp)
 
 add_test(
     NAME canonical_cavity_regression
@@ -53,3 +63,12 @@ add_test(
         --no-fields
 )
 set_tests_properties(canonical_cavity_regression PROPERTIES TIMEOUT 120)
+
+add_test(NAME canonical_multigrid_regression COMMAND lid_cavity
+    --single --N 32 --Re 100 --scheme upwind --pressure MG --strict --no-fields)
+set_tests_properties(canonical_multigrid_regression PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE)
+
+if(LIDCAVITY_ENABLE_OPENMP)
+    add_lidcavity_test(test_openmp_equivalence tests/test_openmp_equivalence.cpp)
+    set_tests_properties(test_openmp_equivalence PROPERTIES TIMEOUT 120)
+endif()
