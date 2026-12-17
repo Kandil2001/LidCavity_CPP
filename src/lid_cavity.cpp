@@ -455,17 +455,28 @@ static double compute_time_step(
     const Field& v,
     double h,
     double viscosity,
+    const std::string& scheme,
     const Config& config
 ) {
-    const double maximum_velocity = std::max({
-        maximum_absolute(u),
-        maximum_absolute(v),
-        config.lid_velocity,
-        1e-12
-    });
-    const double convection_limit = config.cfl * h / maximum_velocity;
-    const double diffusion_limit = 0.24 * h * h / std::max(viscosity, 1e-30);
-    const double dt = std::min({convection_limit, diffusion_limit, config.dt_max});
+    const double umax = std::max({maximum_absolute(u), std::abs(config.lid_velocity), 1e-12});
+    const double vmax = maximum_absolute(v);
+    if (!all_finite(u) || !all_finite(v) || !std::isfinite(viscosity) || viscosity <= 0.0
+        || !std::isfinite(h) || h <= 0.0)
+        throw std::runtime_error("Invalid state for pseudo-time step calculation");
+    const double convection_limit = config.cfl * h / (umax + vmax);
+    const double diffusion_limit = 0.24 * h * h / viscosity;
+    // Frozen-coefficient advection-diffusion bounds with a safety margin.
+    // These are not a proof of nonlinear stability near cavity walls.
+    const std::string method = lower(scheme);
+    double combined_limit;
+    if (method == "upwind") {
+        combined_limit = 0.9 / ((umax + vmax)/h + 4.0*viscosity/(h*h));
+    } else if (method == "central") {
+        combined_limit = 1.8 / (8.0*viscosity/(h*h) + (umax*umax+vmax*vmax)/viscosity);
+    } else {
+        throw std::runtime_error("Convection scheme must be upwind or central");
+    }
+    const double dt = std::min({convection_limit, diffusion_limit, combined_limit, config.dt_max});
     // Never increase a computed stability bound to meet the configured floor.
     if (!std::isfinite(dt) || dt < config.dt_min) {
         throw std::runtime_error("Required pseudo-time step is below the safe configured minimum");
@@ -597,7 +608,7 @@ static std::tuple<Field, Field, double> predict_velocity(
 ) {
     const double h = config.length / static_cast<double>(pressure.rows);
     const double viscosity = config.lid_velocity * config.length / static_cast<double>(reynolds);
-    const double dt = compute_time_step(u, v, h, viscosity, config);
+    const double dt = compute_time_step(u, v, h, viscosity, scheme, config);
     auto [rhs_u, rhs_v] = momentum_rhs(u, v, pressure, reynolds, scheme, config);
     auto [u_star, v_star] = advance_velocity(u, v, rhs_u, rhs_v, config.momentum_relaxation * dt);
     return {std::move(u_star), std::move(v_star), dt};
@@ -1275,6 +1286,9 @@ int main(int argc, char** argv) {
             pressure_solvers = {upper(single_pressure)};
         }
 
+        if (std::any_of(meshes.begin(), meshes.end(), [](int n){return n<2;})
+            || std::any_of(reynolds_numbers.begin(), reynolds_numbers.end(), [](int re){return re<1;}))
+            throw std::runtime_error("Grid size must be at least 2 and Reynolds number positive");
         fs::create_directories(config.data_directory);
         const fs::path summary_path = fs::path(config.data_directory) / ("study_summary_" + lower(mode) + ".csv");
         std::ofstream summary(summary_path);
