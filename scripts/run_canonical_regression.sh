@@ -33,6 +33,9 @@ if float(row["FinalVelocityLinf"]) > 1.0e-7:
     raise SystemExit("Velocity convergence regression")
 if not math.isfinite(float(row["FinalSteadyRateLinf"])) or float(row["FinalSteadyRateLinf"]) > 1.0e-5:
     raise SystemExit("Steady-rate convergence regression")
+for key in ("FinalMomentumULinf", "FinalMomentumVLinf"):
+    if not math.isfinite(float(row[key])) or float(row[key]) > 1e-5:
+        raise SystemExit(f"Momentum convergence regression: {key}")
 if float(row["FinalRcDiv"]) > 1.0e-9:
     raise SystemExit("Divergence convergence regression")
 if int(row["FailedPressureSolves"]) != 0:
