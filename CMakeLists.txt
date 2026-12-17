@@ -42,6 +42,7 @@ add_lidcavity_test(test_poisson tests/test_poisson.cpp)
 add_lidcavity_test(test_convergence tests/test_convergence.cpp)
 add_lidcavity_test(test_production_momentum tests/test_production_momentum.cpp)
 add_lidcavity_test(test_manufactured_momentum tests/test_manufactured_momentum.cpp)
+add_lidcavity_test(test_multigrid tests/test_multigrid.cpp)
 
 add_test(
     NAME canonical_cavity_regression
@@ -55,3 +56,7 @@ add_test(
         --no-fields
 )
 set_tests_properties(canonical_cavity_regression PROPERTIES TIMEOUT 120)
+
+add_test(NAME canonical_multigrid_regression COMMAND lid_cavity
+    --single --N 32 --Re 100 --scheme upwind --pressure MG --strict --no-fields)
+set_tests_properties(canonical_multigrid_regression PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE)
