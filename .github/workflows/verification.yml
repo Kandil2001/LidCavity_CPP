@@ -54,3 +54,17 @@ jobs:
 
       - name: Run canonical converged case
         run: bash scripts/run_canonical_regression.sh
+
+  openmp-equivalence:
+    runs-on: ubuntu-latest
+    env:
+      OMP_NUM_THREADS: 2
+      OMP_DYNAMIC: "FALSE"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure OpenMP build
+        run: cmake -S . -B build/openmp -DCMAKE_BUILD_TYPE=Release -DLIDCAVITY_ENABLE_OPENMP=ON
+      - name: Build
+        run: cmake --build build/openmp --parallel 2
+      - name: Test threaded implementation
+        run: ctest --test-dir build/openmp --output-on-failure
