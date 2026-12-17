@@ -31,6 +31,8 @@ if row["ValidationPass"] != "1":
     raise SystemExit("Canonical case failed the Ghia benchmark threshold")
 if float(row["FinalVelocityLinf"]) > 1.0e-7:
     raise SystemExit("Velocity convergence regression")
+if not math.isfinite(float(row["FinalSteadyRateLinf"])) or float(row["FinalSteadyRateLinf"]) > 1.0e-5:
+    raise SystemExit("Steady-rate convergence regression")
 if float(row["FinalRcDiv"]) > 1.0e-9:
     raise SystemExit("Divergence convergence regression")
 if int(row["FailedPressureSolves"]) != 0:
@@ -40,3 +42,5 @@ for key in ("Runtime_s", "Ghia_u_L2", "Ghia_v_L2"):
         raise SystemExit(f"Non-finite canonical metric: {key}")
 print("Canonical staggered-grid regression passed.")
 PY
+
+python3 "$ROOT_DIR/tests/test_steady_rate.py" "$ROOT_DIR/bin/lid_cavity"
