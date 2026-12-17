@@ -50,7 +50,17 @@ int main() {
                 expect_near(sv.values[k], gv.values[k], "v pressure gauge invariance");
             std::fill(p.values.begin(), p.values.end(), 0.0);
         }
-        std::cout << "Production momentum stencil checks passed.\n";
+        Field fast_u(n,n+1,1.0), fast_v(n+1,n,0.5);
+        const double low_nu=0.001;
+        const double upwind_dt=compute_time_step(fast_u,fast_v,h,low_nu,"upwind",cfg);
+        const double central_dt=compute_time_step(fast_u,fast_v,h,low_nu,"central",cfg);
+        const double central_bound=1.8/(8.0*low_nu/(h*h)+1.25/low_nu);
+        if (!(central_dt>0.0 && central_dt<upwind_dt && central_dt<=central_bound))
+            throw std::runtime_error("Combined central stability bound regression");
+        const double combined_upwind=0.9/(1.5/h+4.0*low_nu/(h*h));
+        if (!(upwind_dt>0.0 && upwind_dt<=combined_upwind))
+            throw std::runtime_error("Combined upwind stability bound regression");
+        std::cout << "Production momentum stencil and time-step checks passed.\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';
