@@ -26,6 +26,8 @@ def main():
     parser.add_argument("--repetitions", type=int, default=3)
     parser.add_argument("--timeout", type=float, default=1800)
     parser.add_argument("--seed", type=int, default=20261217)
+    parser.add_argument("--source-revision", help="Source commit for exported source without Git")
+    parser.add_argument("--build-metadata", type=Path, help="Compiler and build configuration record")
     args = parser.parse_args()
     if args.repetitions < 1 or args.timeout <= 0 or min(args.grids) < 2 or min(args.reynolds) < 1:
         parser.error("positive repetitions, timeout, Reynolds numbers and grids >=2 required")
@@ -33,8 +35,14 @@ def main():
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=False)
     root = Path(__file__).resolve().parents[1]
-    git = subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"], capture_output=True, text=True)
-    meta = {"commit": git.stdout.strip() if git.returncode == 0 else None,
+    try:
+        git = subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"], capture_output=True, text=True)
+        commit = git.stdout.strip() if git.returncode == 0 else None
+    except FileNotFoundError:
+        commit = None
+    meta = {"commit": args.source_revision or commit,
+            "build_metadata": args.build_metadata.read_text() if args.build_metadata else None,
+            "slurm": {key: value for key, value in os.environ.items() if key in ("SLURM_JOB_ID", "SLURM_CPUS_PER_TASK", "SLURM_JOB_PARTITION", "SLURM_JOB_NODELIST")},
             "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
             "host": platform.node(), "platform": platform.platform(),
             "cpu_count": os.cpu_count(), "processor": platform.processor(),
