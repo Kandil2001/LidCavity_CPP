@@ -219,6 +219,9 @@ static double v_with_wall_ghost(const Field& v, int i, int j, int cells) {
 
 static Field divergence(const Field& u, const Field& v, double dx, double dy, int cells) {
     Field result(cells, cells, 0.0);
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if(cells >= 64)
+#endif
     for (int i = 0; i < cells; ++i) {
         for (int j = 0; j < cells; ++j) {
             result(i, j) = (u(i, j + 1) - u(i, j)) / dx
@@ -231,6 +234,9 @@ static Field divergence(const Field& u, const Field& v, double dx, double dy, in
 static double poisson_residual(const Field& pressure, const Field& rhs, double h) {
     const int cells = pressure.rows;
     double maximum = 0.0;
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if(cells >= 64) reduction(max:maximum)
+#endif
     for (int i = 0; i < cells; ++i) {
         for (int j = 0; j < cells; ++j) {
             double laplacian = 0.0;
@@ -247,7 +253,8 @@ static double poisson_residual(const Field& pressure, const Field& rhs, double h
                 laplacian += pressure(i, j + 1) - pressure(i, j);
             }
             laplacian /= h * h;
-            maximum = std::max(maximum, std::abs(laplacian - rhs(i, j)));
+            const double defect = std::abs(laplacian - rhs(i,j));
+            maximum = std::max(maximum, std::isfinite(defect) ? defect : std::numeric_limits<double>::infinity());
         }
     }
     return maximum;
@@ -259,6 +266,9 @@ static void mg_smooth(Field& p, const Field& rhs, double h, int sweeps) {
     const int n = p.rows;
     for (int sweep = 0; sweep < sweeps; ++sweep) {
         for (int color = 0; color < 2; ++color) {
+#ifdef _OPENMP
+            #pragma omp parallel for schedule(static) if(n >= 64)
+#endif
             for (int i = 0; i < n; ++i) {
                 for (int j = (color - i % 2 + 2) % 2; j < n; j += 2) {
                     double sum = 0.0;
@@ -278,6 +288,9 @@ static void mg_smooth(Field& p, const Field& rhs, double h, int sweeps) {
 static Field mg_defect(const Field& p, const Field& rhs, double h) {
     const int n = p.rows;
     Field r(n,n);
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if(n >= 64)
+#endif
     for (int i=0; i<n; ++i) for (int j=0; j<n; ++j) {
         double lap = 0.0;
         if (i>0) lap += p(i-1,j)-p(i,j);
@@ -293,6 +306,9 @@ static Field mg_defect(const Field& p, const Field& rhs, double h) {
 static Field mg_restrict(const Field& fine) {
     const int n = fine.rows/2;
     Field coarse(n,n);
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if(n >= 64)
+#endif
     for (int i=0; i<n; ++i) for (int j=0; j<n; ++j)
         coarse(i,j) = 0.25*(fine(2*i,2*j)+fine(2*i+1,2*j)
                            +fine(2*i,2*j+1)+fine(2*i+1,2*j+1));
@@ -302,6 +318,9 @@ static Field mg_restrict(const Field& fine) {
 
 static void mg_prolong_add(Field& fine, const Field& coarse) {
     const int n=coarse.rows;
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if(fine.rows >= 64)
+#endif
     for (int i=0; i<fine.rows; ++i) for (int j=0; j<fine.cols; ++j) {
         const double y=0.5*(i+0.5)-0.5, x=0.5*(j+0.5)-0.5;
         const int iy=static_cast<int>(std::floor(y)), ix=static_cast<int>(std::floor(x));
@@ -391,6 +410,9 @@ static std::pair<Field, PoissonInfo> solve_pressure_poisson(
 
     for (int iteration = 1; iteration <= config.poisson_max_iterations; ++iteration) {
         for (int color = 0; color < 2; ++color) {
+#ifdef _OPENMP
+            #pragma omp parallel for schedule(static) if(cells >= 64)
+#endif
             for (int i = 0; i < cells; ++i) {
                 for (int j = 0; j < cells; ++j) {
                     if (((i + j) & 1) != color) {
@@ -497,10 +519,15 @@ static std::pair<Field, Field> momentum_rhs_with_viscosity(
     const int cells = pressure.rows;
     const double h = config.length / static_cast<double>(cells);
     const std::string scheme = lower(scheme_name);
+    if (scheme != "upwind" && scheme != "central")
+        throw std::runtime_error("Convection scheme must be upwind or central");
 
     Field rhs_u(u.rows, u.cols, 0.0);
     Field rhs_v(v.rows, v.cols, 0.0);
 
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if(cells >= 64)
+#endif
     for (int i = 0; i < cells; ++i) {
         for (int j = 1; j < cells; ++j) {
             const double u_center = u(i, j);
@@ -519,15 +546,13 @@ static std::pair<Field, Field> momentum_rhs_with_viscosity(
             if (scheme == "central") {
                 du_dx = (u_east - u_west) / (2.0 * h);
                 du_dy = (u_north - u_south) / (2.0 * h);
-            } else if (scheme == "upwind") {
+            } else {
                 du_dx = u_center >= 0.0
                     ? (u_center - u_west) / h
                     : (u_east - u_center) / h;
                 du_dy = v_at_u >= 0.0
                     ? (u_center - u_south) / h
                     : (u_north - u_center) / h;
-            } else {
-                throw std::runtime_error("Convection scheme must be upwind or central");
             }
 
             const double laplacian = (
@@ -541,6 +566,9 @@ static std::pair<Field, Field> momentum_rhs_with_viscosity(
         }
     }
 
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if(cells >= 64)
+#endif
     for (int i = 1; i < cells; ++i) {
         for (int j = 0; j < cells; ++j) {
             const double v_center = v(i, j);
@@ -559,7 +587,7 @@ static std::pair<Field, Field> momentum_rhs_with_viscosity(
             if (scheme == "central") {
                 dv_dx = (v_east - v_west) / (2.0 * h);
                 dv_dy = (v_north - v_south) / (2.0 * h);
-            } else if (scheme == "upwind") {
+            } else {
                 dv_dx = u_at_v >= 0.0
                     ? (v_center - v_west) / h
                     : (v_east - v_center) / h;
@@ -595,8 +623,14 @@ static std::pair<Field, Field> advance_velocity(
     double factor
 ) {
     Field u_star = u, v_star = v;
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if(u.rows >= 64)
+#endif
     for (std::size_t k = 0; k < u.values.size(); ++k)
         u_star.values[k] += factor * rhs_u.values[k];
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if(u.rows >= 64)
+#endif
     for (std::size_t k = 0; k < v.values.size(); ++k)
         v_star.values[k] += factor * rhs_v.values[k];
     return {std::move(u_star), std::move(v_star)};
@@ -623,12 +657,21 @@ static PoissonInfo project_velocity(
     Field rhs = divergence(u, v, h, h, cells);
     for (double& value : rhs.values) value /= dt;
     auto [correction, info] = solve_pressure_poisson(std::move(rhs), h, pressure_solver, config);
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if(cells >= 64)
+#endif
     for (int i = 0; i < cells; ++i)
         for (int j = 1; j < cells; ++j)
             u(i,j) -= dt*(correction(i,j)-correction(i,j-1))/h;
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if(cells >= 64)
+#endif
     for (int i = 1; i < cells; ++i)
         for (int j = 0; j < cells; ++j)
             v(i,j) -= dt*(correction(i,j)-correction(i-1,j))/h;
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if(cells >= 64)
+#endif
     for (std::size_t k=0; k<pressure.values.size(); ++k)
         pressure.values[k] += config.pressure_relaxation * correction.values[k];
     remove_mean(pressure);
