@@ -40,6 +40,7 @@ endfunction()
 add_lidcavity_test(test_operators tests/test_operators.cpp)
 add_lidcavity_test(test_poisson tests/test_poisson.cpp)
 add_lidcavity_test(test_convergence tests/test_convergence.cpp)
+add_lidcavity_test(test_production_momentum tests/test_production_momentum.cpp)
 
 add_test(
     NAME canonical_cavity_regression
