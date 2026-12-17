@@ -68,3 +68,24 @@ jobs:
         run: cmake --build build/openmp --parallel 2
       - name: Test threaded implementation
         run: ctest --test-dir build/openmp --output-on-failure
+
+  pressure-benchmark-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build serial release
+        run: |
+          cmake -S . -B build/bench -DCMAKE_BUILD_TYPE=Release
+          cmake --build build/bench --target lid_cavity --parallel 2
+      - name: Smoke test benchmark harness (not a performance study)
+        run: >-
+          python3 scripts/benchmark_pressure_solvers.py
+          --binary build/bench/lid_cavity --output benchmark-smoke
+          --grids 32 --reynolds 100 --schemes upwind
+          --solvers RBSOR MG --repetitions 1 --timeout 120
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pressure-benchmark-smoke
+          path: benchmark-smoke/
+          if-no-files-found: warn
