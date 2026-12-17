@@ -27,6 +27,7 @@ int main() {
             const auto four=solve_case(2,64,100,"upwind",pressure,cfg);
             if(one.status!="max_iterations"||four.status!=one.status
                ||one.iterations!=12||four.iterations!=12
+               ||one.actual_threads!=1||four.actual_threads!=4
                ||one.failed_pressure_solves!=0||four.failed_pressure_solves!=0)
                 throw std::runtime_error("OpenMP fixed-work regression did not complete");
             compare(one.u_face,four.u_face,"u");
