@@ -371,17 +371,16 @@ static double compute_time_step(
 
 // Evaluate the actual unrelaxed discrete momentum RHS on interior velocity faces.
 // This is also the single source of the predictor's spatial discretization.
-static std::pair<Field, Field> momentum_rhs(
+static std::pair<Field, Field> momentum_rhs_with_viscosity(
     const Field& u,
     const Field& v,
     const Field& pressure,
-    int reynolds,
+    double viscosity,
     const std::string& scheme_name,
     const Config& config
 ) {
     const int cells = pressure.rows;
     const double h = config.length / static_cast<double>(cells);
-    const double viscosity = config.lid_velocity * config.length / static_cast<double>(reynolds);
     const std::string scheme = lower(scheme_name);
 
     Field rhs_u(u.rows, u.cols, 0.0);
@@ -466,6 +465,14 @@ static std::pair<Field, Field> momentum_rhs(
     }
 
     return {std::move(rhs_u), std::move(rhs_v)};
+}
+
+static std::pair<Field, Field> momentum_rhs(
+    const Field& u, const Field& v, const Field& pressure,
+    int reynolds, const std::string& scheme, const Config& config
+) {
+    const double viscosity = config.lid_velocity * config.length / static_cast<double>(reynolds);
+    return momentum_rhs_with_viscosity(u, v, pressure, viscosity, scheme, config);
 }
 
 static std::tuple<Field, Field, double> predict_velocity(
