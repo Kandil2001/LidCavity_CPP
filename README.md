@@ -1,7 +1,7 @@
 # Lid-Driven Cavity Flow Solver in C++
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Status-Phase%202%20verified-brightgreen.svg" alt="Phase 2 verified">
+  <img src="https://img.shields.io/badge/Status-Phase%203%20development-brightgreen.svg" alt="Phase 3 development">
   <img src="https://img.shields.io/badge/C%2B%2B-17-blue.svg" alt="C++17">
   <img src="https://img.shields.io/badge/Grid-staggered%20MAC-blueviolet.svg" alt="Staggered MAC grid">
   <a href="https://github.com/Kandil2001/LidCavity_CPP/actions/workflows/ci.yml">
@@ -13,13 +13,13 @@
   <img src="https://img.shields.io/badge/License-MIT-lightgrey.svg" alt="MIT License">
 </p>
 
-A serial C++17 solver for the two-dimensional incompressible lid-driven cavity benchmark.
+A C++17 solver for the two-dimensional incompressible lid-driven cavity benchmark, with a serial reference build and an optional shared-core OpenMP build.
 
 The production solver uses a staggered Marker-and-Cell arrangement, a pseudo-transient projection method, compatible pressure-gradient and divergence operators, and convergence-aware termination. The repository also contains manufactured Poisson verification, discrete-operator tests, sanitizer builds, Ghia centerline comparisons, and configurable parameter studies.
 
-## What is verified
+## Established Phase 2 baseline and Phase 3 verification
 
-The current Phase 2 regression set has been exercised with:
+The historical Phase 2 regression set was exercised with:
 
 - the canonical `N=32`, `Re=100`, upwind, RBSOR case;
 - all six `N=32` combinations at `Re=100`, `400`, and `1000` with upwind and central convection using RBSOR;
@@ -29,7 +29,7 @@ The current Phase 2 regression set has been exercised with:
 - GCC and Clang builds in Debug and Release configurations;
 - AddressSanitizer and UndefinedBehaviorSanitizer checks.
 
-The canonical strict case converges automatically rather than stopping at a configured iteration limit.
+The canonical strict case is continuously checked for convergence rather than stopping at a configured iteration limit. Phase 3 adds direct momentum residuals, manufactured-flow verification, multigrid and OpenMP equivalence; consult the Numerical verification workflow for the exact revision under test. The complete historical study must be repeated before publishing new convergence-controlled timing claims.
 
 ## Numerical method
 
@@ -183,6 +183,20 @@ MG uses a zero-mean cell-centered Neumann pressure correction, red-black pre/pos
 
 The benchmark writes raw outcomes, a repeated-run summary, build/source metadata and per-run logs. A group receives a headline median only if every repetition passes convergence and Ghia thresholds. Use a fresh output directory for each study. On a Slurm cluster, submit `hpc/pressure_benchmark.slurm` with the appropriate site-specific partition/account; use `SOURCE_REVISION` for exported source without Git metadata.
 
+## OpenMP build and scaling
+
+```bash
+cmake -S . -B build/openmp -DCMAKE_BUILD_TYPE=Release -DLIDCAVITY_ENABLE_OPENMP=ON
+cmake --build build/openmp --parallel
+OMP_NUM_THREADS=2 ctest --test-dir build/openmp --output-on-failure
+python3 scripts/benchmark_pressure_solvers.py \
+    --binary build/openmp/lid_cavity --output results/openmp-study \
+    --grids 64 128 --reynolds 100 --schemes upwind \
+    --solvers MG --threads 1 2 4 --repetitions 3
+```
+
+The OpenMP build parallelizes independent spatial loops and each red-black color separately, retaining synchronization between colors. Grids below 64 use serial loops to avoid excessive threading overhead. The production equivalence test compares u, v and pressure after identical fixed-work runs using one and four threads. This is an equivalence check, not a measured speedup. The benchmark records the binary build information and actual thread-team size, pins the thread policy, and rejects mismatched team counts. Slurm users can submit `hpc/openmp_benchmark.slurm` with the appropriate site-specific partition/account.
+
 ## Output files
 
 Each case writes:
@@ -202,6 +216,7 @@ The summary separates:
 - runtime;
 - normalized pseudo-time update rate (`FinalSteadyRateLinf`);
 - separate momentum equation residuals (`FinalMomentumULinf`, `FinalMomentumVLinf`);
+- actual thread-team size (`ActualThreads`);
 - Ghia benchmark agreement.
 
 The history file stores iteration-by-iteration convergence information. The field file contains cell-center coordinates, velocity, pressure, speed, and vorticity.
@@ -236,7 +251,7 @@ This is an educational CFD and numerical-verification project, not a production 
 
 Current limitations include:
 
-- serial CPU execution only;
+- serial and optional OpenMP CPU execution; no MPI or GPU backend for this shared MAC core yet;
 - explicit pseudo-time momentum advancement;
 - multigrid currently uses geometric coarsening on square grids; each level above 8 must have an even dimension;
 - the combined explicit time-step bounds are frozen-coefficient estimates, not a proof of nonlinear wall stability;
@@ -244,7 +259,7 @@ Current limitations include:
 - no formal experimental validation;
 - the exhaustive 36-case study can be computationally expensive, especially with RBGS and `N=128`.
 
-Parallel C++, MPI, OpenMP, CUDA, MATLAB, and Python comparisons belong to the separate solver-comparison project and are intentionally not developed in this repository.
+The separate solver-comparison repository retains historical cross-language, streamfunction-vorticity and CUDA work. The optional OpenMP build here is a first shared-core backend; timings must not be mixed with those different formulations.
 
 ## Reference
 
