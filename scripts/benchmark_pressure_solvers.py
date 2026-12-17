@@ -38,6 +38,9 @@ def main():
     if allocation and max(args.threads) > int(allocation):
         parser.error("requested threads exceed Slurm CPU allocation")
     binary = args.binary.resolve(strict=True)
+    build_info = subprocess.check_output([str(binary), "--build-info"], text=True).strip()
+    if any(t > 1 for t in args.threads) and "OpenMP=1" not in build_info.splitlines():
+        parser.error("thread scaling requires an OpenMP-enabled binary")
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=False)
     root = Path(__file__).resolve().parents[1]
@@ -50,6 +53,7 @@ def main():
             "build_metadata": args.build_metadata.read_text() if args.build_metadata else None,
             "slurm": {key: value for key, value in os.environ.items() if key in ("SLURM_JOB_ID", "SLURM_CPUS_PER_TASK", "SLURM_JOB_PARTITION", "SLURM_JOB_NODELIST")},
             "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
+            "binary_build_info": build_info,
             "host": platform.node(), "platform": platform.platform(),
             "cpu_count": os.cpu_count(), "processor": platform.processor(),
             "grids": args.grids, "reynolds": args.reynolds, "schemes": args.schemes,
@@ -66,7 +70,7 @@ def main():
     metrics = ["Status","Quality","Iterations","FinalVelocityLinf","FinalSteadyRateLinf",
                "FinalMomentumULinf","FinalMomentumVLinf","FinalRcDiv","FinalDivergenceL2",
                "GlobalMassImbalance","FailedPressureSolves","AvgPoissonIterations","Runtime_s",
-               "HasGhia","ValidationPass","Ghia_u_L2","Ghia_v_L2"]
+               "HasGhia","ValidationPass","Ghia_u_L2","Ghia_v_L2","ActualThreads"]
     fields = ["N","Re","Scheme","PressureSolver","Threads","Repetition","Outcome","ReturnCode","Wall_s"]+metrics
     with (output/"runs.csv").open("w", newline="") as file:
         writer=csv.DictWriter(file,fieldnames=fields)
@@ -91,7 +95,7 @@ def main():
                                 result=list(csv.DictReader(source))
                             if len(result)==1:
                                 row.update({key:result[0].get(key,"") for key in metrics})
-                                if process.returncode==0 and row["Status"]=="converged":
+                                if process.returncode==0 and row["Status"]=="converged" and row["ActualThreads"]==str(threads):
                                     finite=all(math.isfinite(float(row[k])) for k in
                                                ("FinalVelocityLinf","FinalSteadyRateLinf","FinalMomentumULinf","FinalMomentumVLinf","Runtime_s"))
                                     if finite and row["HasGhia"]=="1" and row["ValidationPass"]=="1":
