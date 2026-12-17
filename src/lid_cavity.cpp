@@ -14,6 +14,9 @@
 #include <tuple>
 #include <utility>
 #include <vector>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 namespace fs = std::filesystem;
 constexpr double PI = 3.141592653589793238462643383279502884;
@@ -110,6 +113,7 @@ struct Result {
     std::string quality = "needs_improvement";
 
     int iterations = 0;
+    int actual_threads = 1;
     int local_max_iterations = 0;
     int failed_pressure_solves = 0;
     int consecutive_pass_count = 0;
@@ -918,6 +922,16 @@ static Result solve_case(
     result.scheme = scheme;
     result.pressure_solver = pressure_solver;
     result.local_max_iterations = config.max_iterations;
+#ifdef _OPENMP
+    // Probe the actual team before the timed solve, without charging startup to one case.
+    if (cells >= 64) {
+        #pragma omp parallel
+        {
+            #pragma omp single
+            result.actual_threads = omp_get_num_threads();
+        }
+    }
+#endif
 
     int consecutive_passes = 0;
     int consecutive_pressure_failures = 0;
@@ -1121,7 +1135,7 @@ static void write_summary_header(std::ofstream& output) {
            << "FinalRu,FinalRv,FinalRcMass,FinalRcDiv,Runtime_s,AvgPoissonIterations,"
            << "AvgPoissonRelResidual,PressureSaturationRatio,HasGhia,ValidationPass,"
            << "Ghia_u_L2,Ghia_v_L2,Ghia_u_Linf,Ghia_v_Linf,Ghia_u_L2_Limit,Ghia_v_L2_Limit,"
-           << "FinalVelocityLinf,FinalDivergenceL2,GlobalMassImbalance,FailedPressureSolves,ConsecutivePasses,FinalSteadyRateLinf,FinalMomentumULinf,FinalMomentumVLinf\n";
+           << "FinalVelocityLinf,FinalDivergenceL2,GlobalMassImbalance,FailedPressureSolves,ConsecutivePasses,FinalSteadyRateLinf,FinalMomentumULinf,FinalMomentumVLinf,ActualThreads\n";
 }
 
 static void write_summary_row(std::ofstream& output, const Result& result) {
@@ -1151,7 +1165,8 @@ static void write_summary_row(std::ofstream& output, const Result& result) {
            << result.consecutive_pass_count << ','
            << result.final_residuals.steady_rate_linf << ','
            << result.final_residuals.momentum_u_linf << ','
-           << result.final_residuals.momentum_v_linf << '\n';
+           << result.final_residuals.momentum_v_linf << ','
+           << result.actual_threads << '\n';
 }
 
 static void configure_mode(
@@ -1207,6 +1222,7 @@ static void print_usage(const char* executable) {
         << "  " << executable << " --mode smoke|single|quick|medium|grid|full\n"
         << "  " << executable << " --single --N 32 --Re 100 --scheme upwind --pressure RBSOR\n\n"
         << "Options:\n"
+        << "  --build-info                   Report compiled execution backend\n"
         << "  --no-fields                    Skip full field CSV output\n"
         << "  --strict                       Return a non-zero exit code when a case does not converge\n"
         << "  --maxIter VALUE                Maximum outer iterations\n"
@@ -1245,7 +1261,14 @@ int main(int argc, char** argv) {
                 return argv[++i];
             };
 
-            if (argument == "--help" || argument == "-h") {
+            if (argument == "--build-info") {
+#ifdef _OPENMP
+                std::cout << "OpenMP=1\nOpenMPVersion=" << _OPENMP << "\n";
+#else
+                std::cout << "OpenMP=0\n";
+#endif
+                return 0;
+            } else if (argument == "--help" || argument == "-h") {
                 print_usage(argv[0]);
                 return 0;
             } else if (argument == "--mode") {
